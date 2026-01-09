@@ -4,11 +4,12 @@
 
 const { MongoClient } = require('mongodb');
 const fs = require('fs');
-const https = require('https');
+// Use the official Google Generative AI SDK
+const { GoogleGenerativeAI } = require('@google/generative-ai');
 
-const MONGO_URL = '';
-const OPENAI_API_KEY = '';
+const MONGO_URL = 'db url here';
 const SAMPLE_SIZE = 20;
+const GEMINI_API_KEY = 'api key here';
 const OUTPUT_FILE = 'prompt.txt';
 
 function getType(val) {
@@ -39,58 +40,73 @@ async function extractSchema() {
   const db = client.db(dbName);
   const collections = await db.listCollections().toArray();
   const result = {};
+  const samples = {};
+  // First, sample documents and _id values for each collection
   for (const coll of collections) {
     const docs = await db.collection(coll.name).find({}).limit(SAMPLE_SIZE).toArray();
     result[coll.name] = inferSchema(docs);
+    samples[coll.name] = docs;
+  }
+  // Build a map of collection name to set of _id values
+  const idMap = {};
+  for (const coll in samples) {
+    idMap[coll] = new Set(samples[coll].map(doc => String(doc._id)));
+  }
+  // Detect references
+  const relationships = [];
+  for (const [coll, docs] of Object.entries(samples)) {
+    for (const doc of docs) {
+      for (const field in doc) {
+        if ((field.endsWith('Id') || field.endsWith('_id')) && field !== '_id' && doc[field]) {
+          const value = String(doc[field]);
+          for (const [targetColl, ids] of Object.entries(idMap)) {
+            if (targetColl !== coll && ids.has(value)) {
+              relationships.push({
+                from: coll,
+                field,
+                to: targetColl,
+                toField: '_id'
+              });
+            }
+          }
+        }
+      }
+    }
   }
   await client.close();
-  return result;
+  console.log('Extracted schema for database:', result);
+  console.log('Detected relationships:', relationships);
+  return { schema: result, relationships };
 }
 
-function sendToOpenAI(schemaJson) {
-  return new Promise((resolve, reject) => {
-    const prompt = `Given the following MongoDB collection schemas, generate a Mermaid ER diagram. Highlight relationships (e.g., tasks.caseId and documents.caseId reference cases._id):\n\n${JSON.stringify(schemaJson, null, 2)}`;
-    const data = JSON.stringify({
-      model: "gpt-4o",
-      messages: [
-        { "role": "system", "content": "You are a helpful assistant that generates Mermaid ER diagram prompts from MongoDB schemas." },
-        { "role": "user", "content": prompt }
-      ],
-      max_tokens: 800
-    });
-    const options = {
-      hostname: 'api.openai.com',
-      path: '/v1/chat/completions',
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'Authorization': `Bearer ${OPENAI_API_KEY}`
-      }
-    };
-    const req = https.request(options, res => {
-      let body = '';
-      res.on('data', chunk => { body += chunk; });
-      res.on('end', () => {
-        try {
-          const response = JSON.parse(body);
-          const mermaidPrompt = response.choices[0].message.content;
-          resolve(mermaidPrompt);
-        } catch (e) {
-          reject('Error parsing OpenAI response: ' + e + '\n' + body);
-        }
-      });
-    });
-    req.on('error', error => reject('Request error: ' + error));
-    req.write(data);
-    req.end();
-  });
+
+
+async function sendToGemini(schemaJson) {
+  const prompt = `Given the following MongoDB collection schemas, generate a Mermaid ER diagram. Highlight relationships (e.g., tasks.caseId and documents.caseId reference cases._id):\n\n${JSON.stringify(schemaJson, null, 2)}`;
+  const genAI = new GoogleGenerativeAI(GEMINI_API_KEY);
+  const model = genAI.getGenerativeModel({ model: "gemini-2.5-flash" });
+  const result = await model.generateContent(prompt);
+  // The SDK returns a response with a candidates array
+  const mermaidPrompt = result.response.candidates && result.response.candidates[0] && result.response.candidates[0].content && result.response.candidates[0].content.parts[0].text;
+  if (mermaidPrompt) {
+    return mermaidPrompt;
+  } else {
+    throw new Error('No valid response from Gemini. Full response: ' + JSON.stringify(result.response));
+  }
 }
 
 async function main() {
   try {
-    const schema = await extractSchema();
-    const mermaidPrompt = await sendToOpenAI(schema);
-    fs.writeFileSync(OUTPUT_FILE, mermaidPrompt);
+    const { schema, relationships } = await extractSchema();
+    let relText = '';
+    if (relationships.length > 0) {
+      relText = '\nDetected relationships:';
+      for (const rel of relationships) {
+        relText += `\n- ${rel.from}.${rel.field} references ${rel.to}.${rel.toField}`;
+      }
+    }
+    const mermaidPrompt = await sendToGemini({ schema, relationships });
+    fs.writeFileSync(OUTPUT_FILE, mermaidPrompt + relText);
     console.log('Mermaid prompt saved to', OUTPUT_FILE);
   } catch (err) {
     console.error(err);
