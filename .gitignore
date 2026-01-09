@@ -1,0 +1,7 @@
+node_modules/
+prompt.txt
+.env
+*.log
+.DS_Store
+openai_mermaid_prompt.js
+openai_mermaid_prompt_and_save.js
